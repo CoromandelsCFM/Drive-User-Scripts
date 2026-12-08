@@ -12,7 +12,7 @@ Userscripts (Tampermonkey / Violentmonkey) that tweak the ad log screens in the 
 | Warnings list | Under-filled, over-filled and clash warnings only count on breaks whose inventory type includes `STD`. Non-STD breaks are left out of the list unless a spot in them is missing audio (then only that badge shows). |
 | Clashes (everywhere) | Voice clashes between spots voiced by `TRB-VOICE` are ignored: warnings list, break badges, spot-row highlight and drag preview. Advertiser/content clashes still count. |
 | Main log colours | STD break spot rows: light green = filled and on time with no warnings, light orange = under-filled, light red = over-filled. Spots missing audio are light blue individually. Drive's own spot highlights (clash, outside time, search hit, hover, drag) still show on top. |
-| New Audio dialog | Start Date defaults to today and End Date to a year from today (Kill Date follows automatically, as when you pick an end date). Only fills dates that are blank. |
+| New Audio dialog | Start Date defaults to today, End Date to a year from today (Kill Date follows automatically, as when you pick an end date), and Length to 30 seconds (the storage reference updates to match). Only fills fields that are blank. |
 | Audio media upload | On the Audio screen, media is approved automatically after a successful UPLOAD MEDIA (same as clicking "Media Approved"). Not applied on the Producer board. |
 
 ### Install

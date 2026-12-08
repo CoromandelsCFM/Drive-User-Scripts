@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Drive Helper
 // @namespace    cfm
-// @version      1.5
-// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date defaults, auto-approve uploaded media
+// @version      1.6
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -307,23 +307,37 @@
     }
   };
 
-  // ---- New Audio dialog: prefill Start = today, End = today + 1 year ----
+  // ---- New Audio dialog: prefill Start = today, End = today + 1 year, Length = 30s ----
   // Drive opens it with both dates blank. We go through the dialog's own handlers so the store updates
   // and endDateChanged() fills Kill Date (end + killDateDelay) exactly as if the user picked the date.
-  // Dates are js-joda LocalDates, loaded from Drive's AMD loader.
-  const prefilled = new WeakSet();
+  // Length defaults to 30s via lengthChanged(), which also regenerates the storage reference. That waits
+  // until the dialog's own async setup has fetched the audio code (preview.code), otherwise the two
+  // storage-reference requests race and one overwrites the other.
+  // Dates/durations are js-joda types, loaded from Drive's AMD loader.
+  const DEFAULT_LENGTH_SECONDS = 30;
+  const prefilledDates = new WeakSet(), prefilledLength = new WeakSet();
   const prefillNewAudio = () => {
     for (const p of document.querySelectorAll('ux-dialog drv-date-picker')) {
       const vm = (p.au?.controller?.boundProperties || [])
         .map(b => b.binding?.source?.bindingContext).find(c => c?._addAudioCommand && c.endDateChanged);
-      if (!vm || prefilled.has(vm) || !vm.preview) continue;
-      prefilled.add(vm);
-      if (vm.preview.startDate || vm.preview.endDate) continue; // opened with dates already (e.g. a copy)
-      window.require(['@js-joda/core'], ({ LocalDate }) => {
-        const today = LocalDate.now();
-        if (!vm.preview.startDate) vm.changed({ stopPropagation() {} }, { startDate: today });
-        if (!vm.preview.endDate) vm.endDateChanged(today.plusYears(1));
-      });
+      if (!vm?.preview) continue;
+      if (!prefilledDates.has(vm)) {
+        prefilledDates.add(vm);
+        if (!vm.preview.startDate && !vm.preview.endDate) { // not opened with dates already (e.g. a copy)
+          window.require(['@js-joda/core'], ({ LocalDate }) => {
+            const today = LocalDate.now();
+            if (!vm.preview.startDate) vm.changed({ stopPropagation() {} }, { startDate: today });
+            if (!vm.preview.endDate) vm.endDateChanged(today.plusYears(1));
+          });
+        }
+      }
+      if (!prefilledLength.has(vm) && vm.preview.code) {
+        prefilledLength.add(vm);
+        const len = vm.preview.length;
+        if (!len || (typeof len.seconds === 'function' && len.seconds() === 0)) {
+          window.require(['@js-joda/core'], ({ Duration }) => vm.lengthChanged(Duration.ofSeconds(DEFAULT_LENGTH_SECONDS)));
+        }
+      }
     }
   };
 
