@@ -1,0 +1,7 @@
+# Captured browser traffic - contains real ad log / client data, never commit
+tools/captures/
+
+# Scratch JS snippets used with tools/cdp_eval.py
+scratch/
+
+__pycache__/

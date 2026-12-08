@@ -1,0 +1,321 @@
+// ==UserScript==
+// @name         Drive header weekday
+// @namespace    cfm
+// @version      1.3
+// @description  Ad log tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring
+// @match        https://cfm.drive.software/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  const RE = /^(\s*)(\d{2} [A-Z][a-z]{2} \d{4})(\s*)$/; // only bare dates, so already-prefixed ones are skipped
+
+  // Prefix a weekday onto a text node holding a bare "03 Dec 2026" date.
+  // Edits the node in place so the app's data binding keeps working when the date changes.
+  const addWeekday = t => {
+    const m = t && t.nodeType === 3 && t.data.match(RE);
+    if (!m) return;
+    const d = new Date(m[2]);
+    if (isNaN(d)) return;
+    t.data = m[1] + d.toLocaleDateString('en-NZ', { weekday: 'short' }) + ' ' + m[2] + m[3];
+  };
+
+  // Ad log tab headers: "CFM - 03 Dec 2026"
+  const fixHeaders = () => {
+    for (const el of document.querySelectorAll('.title span.small')) addWeekday(el.firstChild);
+  };
+
+  // Log selector: Date column of the ad logs table
+  const fixSelector = () => {
+    for (const table of document.querySelectorAll('table.drv-table')) {
+      const ths = [...table.querySelectorAll('thead th')];
+      const col = ths.findIndex(th => th.dataset.key === 'date');
+      if (col < 0) continue;
+      for (const tr of table.tBodies[0]?.rows || []) {
+        const span = tr.cells[col]?.querySelector('span');
+        if (span) addWeekday(span.firstChild);
+      }
+    }
+  };
+
+  // ---- Warnings: clashes / over-allocated / empty (under-booked) only count on STD breaks ----
+  const WARN = { empty: 2, clashes: 3, overAllocated: 5 };
+  const isStd = codes => String(codes || '').split(',').some(c => c.trim() === 'STD');
+  const cache = new WeakMap(); // selector output -> filtered output, so we hand back stable arrays
+
+  const filterBreaks = vm => {
+    const list = vm.adBreaks;
+    if (!Array.isArray(list)) return list;
+    if (cache.has(list)) return cache.get(list);
+    const state = vm._store.getState();
+    const breaksMap = vm._selector.adBreaks.dependencies[1](state) || {};
+    const std = new Map((breaksMap[vm._adLogId] || []).map(b => [String(b.breakTime), isStd(b.inventoryTypeCodes)]));
+    const wid = vm.warning && vm.warning.id;
+    const out = list
+      .map(b => {
+        if (std.get(String(b.breakTime)) !== false) return b; // STD breaks: shown as Drive shows them
+        // Non-STD breaks: only listed when missing audio, and only that badge shown
+        return b.audioStatus ? { ...b, underBookedStatus: '', overBookedStatus: '', clashStatus: '',
+                                 placedOutsideStatus: '', outsideLineTypeStatus: '' } : null;
+      })
+      .filter(b => b && (wid === WARN.empty ? b.underBookedStatus
+                 : wid === WARN.clashes ? b.clashStatus
+                 : wid === WARN.overAllocated ? b.overBookedStatus
+                 : true));
+    cache.set(list, out);
+    return out;
+  };
+
+  // ---- Clashes: spots voiced by TRB-VOICE never count as voice clashes ----
+  // Drive builds per-break warnings in two shared "buildWarnings" selectors (saved log + drag preview).
+  // Every view (warning list, break badges, spot rows) reads them, so we swap in filtered versions
+  // wherever they are referenced in the selector graph.
+  const IGNORE_VOICE_CODES = ['TRB-VOICE'];
+  const isBuildWarnings = s => typeof s === 'function' && /buildWarnings/.test(String(s.resultFunc || ''));
+
+  const wrapWarnings = orig => {
+    const memo = new WeakMap();
+    const wrapped = function (state) {
+      const list = orig.apply(this, arguments);
+      if (!Array.isArray(list)) return list;
+      if (memo.has(list)) return memo.get(list);
+      const staff = state?.['drive-controls/reference-data']?.staff || {};
+      const ignore = new Set(Object.values(staff).filter(v => IGNORE_VOICE_CODES.includes(v?.code)).map(v => v.id));
+      const spots = orig.dependencies?.[1]?.apply(this, arguments) || [];
+      const voiceOf = new Map(spots.map(s => [s.spotId, s.mainVoiceId]));
+      const out = ignore.size ? list.map(w => {
+        if (!w.voiceClashSpotIds?.length) return w;
+        let ids = w.voiceClashSpotIds.filter(id => !ignore.has(voiceOf.get(id)));
+        if (ids.length < 2) ids = [];
+        return ids.length === w.voiceClashSpotIds.length ? w : { ...w, voiceClashSpotIds: ids };
+      }) : list;
+      memo.set(list, out);
+      return out;
+    };
+    wrapped.__cfmWrapped = true;
+    return wrapped;
+  };
+
+  const wrappers = new Map(); // original selector -> wrapper (one wrapper each, shared by all parents)
+  const patchSelectorGraph = roots => {
+    let changed = false;
+    const seen = new Set();
+    const visit = sel => {
+      if (!sel || seen.has(sel) || !Array.isArray(sel.dependencies)) return;
+      seen.add(sel);
+      sel.dependencies.forEach((dep, i) => {
+        if (!dep || dep.__cfmWrapped) return;
+        if (isBuildWarnings(dep)) {
+          if (!wrappers.has(dep)) wrappers.set(dep, wrapWarnings(dep));
+          sel.dependencies[i] = wrappers.get(dep);
+          changed = true;
+        } else visit(dep);
+      });
+    };
+    roots.forEach(visit);
+    if (changed) seen.forEach(s => s.clearCache?.()); // force recompute with the filtered warnings
+    return changed;
+  };
+
+  const patchClashes = () => {
+    const vms = ['ad-log-warnings', 'ad-log-placed-spots']
+      .map(t => document.querySelector(t)?.au?.controller?.viewModel).filter(Boolean);
+    const roots = vms.flatMap(vm => Object.values(vm._selector || {}).filter(f => typeof f === 'function'));
+    if (patchSelectorGraph(roots)) vms.forEach(vm => vm.sync?.());
+  };
+
+  const patchWarnings = () => {
+    const vm = document.querySelector('ad-log-warnings')?.au?.controller?.viewModel;
+    if (!vm || typeof vm.sync !== 'function') return;
+    const proto = Object.getPrototypeOf(vm);
+    if (proto.__cfmStdOnly) return;
+    proto.__cfmStdOnly = true;
+    const orig = proto.sync;
+    proto.sync = function () {
+      orig.apply(this, arguments);
+      try { this.adBreaks = filterBreaks(this); } catch (e) { console.warn('[Drive userscript] warning filter failed', e); }
+    };
+    vm.sync(); // re-run for the instance already on screen
+  };
+
+  // ---- Main log: tint each break's spot rows by the break's state ----
+  // Each break is its own <tbody> (header row + spot rows); the state goes on the tbody.
+  // Spots missing audio get their own light blue (the rule after the tints, same specificity, so it wins).
+  // Drive's per-spot highlights (clash, outside time, search hit, hover, dragging) are more specific,
+  // so they still show over all of these.
+  const style = document.createElement('style');
+  style.textContent = `
+    tbody[data-cfm-state="ok"]    > tr.ad-log-placed-spot-row { background: #d6f0c2; }
+    tbody[data-cfm-state="under"] > tr.ad-log-placed-spot-row { background: #fddfbf; } /* light under-booked orange */
+    tbody[data-cfm-state="over"]  > tr.ad-log-placed-spot-row { background: #f3c4c4; } /* light over-booked red */
+    tbody > tr.ad-log-placed-spot-row[data-cfm-audio]         { background: #cfebfd; } /* light lightskyblue */
+  `;
+  document.head.appendChild(style);
+
+  // Over/under and "perfect" are only judged on STD breaks. Missing audio is marked per spot, not here.
+  const breakState = b => {
+    if (!isStd(b.codes)) return '';
+    if (b.overBookedStatus) return 'over';
+    if (b.underBookedStatus) return 'under';
+    if (b.clashStatus || b.placedOutsideStatus || b.outsideLineTypeStatus) return ''; // not perfect, but no colour asked for
+    return 'ok';
+  };
+
+  // Drive's merged per-break warnings selector (includes audioSpotIds). Remembered once seen, since the
+  // warnings panel isn't on screen while the Search tab is open.
+  let warnSel = null, warnStore = null;
+  const missingAudioSpotIds = () => {
+    const vm = document.querySelector('ad-log-warnings')?.au?.controller?.viewModel;
+    if (vm) { warnSel = vm._selector.adBreaks.dependencies[3]; warnStore = vm._store; }
+    if (!warnSel) return new Set();
+    try { return new Set(warnSel(warnStore.getState()).flatMap(w => w.audioSpotIds || [])); }
+    catch { return new Set(); }
+  };
+
+  const colourBreaks = () => {
+    const noAudio = missingAudioSpotIds();
+    for (const el of document.querySelectorAll('ad-log-break')) {
+      const b = el.au?.controller?.viewModel?.adBreak;
+      const tb = el.closest('tbody');
+      if (!b || !tb) continue;
+      const s = breakState(b);
+      if ((tb.dataset.cfmState || '') !== s) {
+        if (s) tb.dataset.cfmState = s; else delete tb.dataset.cfmState;
+      }
+      // spot rows render in the same order as adBreak.spots
+      const rows = tb.querySelectorAll(':scope > tr.ad-log-placed-spot-row');
+      rows.forEach((tr, i) => {
+        const miss = noAudio.has(b.spots?.[i]?.spotId);
+        if (miss !== ('cfmAudio' in tr.dataset)) {
+          if (miss) tr.dataset.cfmAudio = ''; else delete tr.dataset.cfmAudio;
+        }
+      });
+    }
+  };
+
+  // ---- Ad clock (log template) used for each day ----
+  // Same read-only query Drive's "Replace Ad Clocks" screen uses. stationId null = all stations for the date.
+  const CLOCK_TTL = 5 * 60 * 1000;
+  const clockCache = new Map(); // 'YYYY-MM-DD' -> { t, p: Promise<Map(stationId -> usage)> }
+  const clocksFor = date => {
+    const hit = clockCache.get(date);
+    if (hit && Date.now() - hit.t < CLOCK_TTL) return hit.p;
+    const p = fetch('/api/query/adclock/usage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date, brandId: null, stationId: null, mondays: true, tuesdays: true, wednesdays: true,
+                             thursdays: true, fridays: true, saturdays: true, sundays: true }),
+    }).then(r => (r.ok ? r.json() : [])).then(list => new Map(list.map(u => [u.stationId, u])))
+      .catch(() => { clockCache.delete(date); return new Map(); });
+    clockCache.set(date, { t: Date.now(), p });
+    return p;
+  };
+
+  // Station display text ("CFM - Coromandel's CFM") -> id, from reference data (fetched once).
+  let stationsP = null;
+  const stationIdByText = () => stationsP || (stationsP = fetch('/api/query/reference-data')
+    .then(r => r.json())
+    .then(rd => new Map(Object.values(rd.stations || {}).map(s => [`${s.code} - ${s.description}`, s.id])))
+    .catch(() => { stationsP = null; return new Map(); }));
+
+  const clockLabel = u => {
+    if (!u?.networkClock) return { text: '', title: '' };
+    const parts = [u.networkClock, u.breakOutClock].filter(Boolean);
+    return { text: parts.map(c => c.code).join(' + '),
+             title: parts.map((c, i) => `${i ? 'Break-out' : 'Network'} clock: ${c.code} – ${c.description}`).join('\n') };
+  };
+  const setLabel = (el, { text, title }) => {
+    if (el.textContent !== text) el.textContent = text;
+    if (el.title !== title) el.title = title;
+  };
+  const isoFromText = s => { // "Thu 10 Dec 2026" / "10 Dec 2026" -> "2026-12-10"
+    const m = String(s).match(/(\d{2} [A-Z][a-z]{2} \d{4})/);
+    const d = m && new Date(m[1]);
+    return d && !isNaN(d) ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : null;
+  };
+
+  // Ad log tab headers: clock code on a second, smaller line under the date.
+  // The tab <a> is a fixed 43px flex box with 10px vertical padding, leaving .title (overflow:hidden) 23px.
+  // Trim that padding on tabs showing a clock so both lines fit. .title is text-align:center, so the clock
+  // line is left-aligned and indented to start under the date.
+  const clockStyle = document.createElement('style');
+  clockStyle.textContent = `
+    shell-tabs a:has(.title > .cfm-clock:not(:empty)) { padding-top: 3px; padding-bottom: 3px; }
+    shell-tabs .title > .cfm-clock { display: block; text-align: left; font-size: 10px; font-weight: normal; line-height: 12px; opacity: .8;
+                                     overflow: hidden; text-overflow: ellipsis; }
+    shell-tabs .title > .cfm-clock:empty { display: none; }
+  `;
+  document.head.appendChild(clockStyle);
+
+  const fixHeaderClocks = () => {
+    for (const a of document.querySelectorAll('shell-tabs a[href^="#/ad-logs/"]')) {
+      const m = a.getAttribute('href').match(/#\/ad-logs\/(\d{4})(\d{2})(\d{2})-(\d+)\//);
+      const title = a.querySelector('.title');
+      const small = title?.querySelector('span.small');
+      if (!m || !small) continue;
+      let lbl = title.querySelector(':scope > .cfm-clock');
+      if (!lbl) {
+        lbl = document.createElement('div');
+        lbl.className = 'cfm-clock';
+        title.appendChild(lbl);
+      }
+      // line it up under the date rather than under the station code
+      const indent = `${Math.max(0, Math.round(small.getBoundingClientRect().left - title.getBoundingClientRect().left))}px`;
+      if (lbl.style.paddingLeft !== indent) lbl.style.paddingLeft = indent;
+      const date = `${m[1]}-${m[2]}-${m[3]}`, stationId = +m[4];
+      clocksFor(date).then(map => {
+        const l = clockLabel(map.get(stationId));
+        setLabel(lbl, l);
+      });
+    }
+  };
+
+  // Log selector: extra "Clock" column after Date
+  const fixSelectorClocks = () => {
+    for (const table of document.querySelectorAll('table.drv-table')) {
+      // indexes are worked out on Drive's own cells only, ignoring the ones we add
+      const own = list => [...list].filter(c => !c.classList.contains('cfm-clock'));
+      const ths = own(table.querySelectorAll('thead th'));
+      const dateTh = ths.find(th => th.dataset.key === 'date');
+      const dateCol = ths.indexOf(dateTh);
+      const stationCol = ths.findIndex(th => th.dataset.key === 'station');
+      if (!dateTh || stationCol < 0) continue;
+      if (!dateTh.nextElementSibling?.classList.contains('cfm-clock')) {
+        const th = document.createElement('th');
+        th.className = 'cfm-clock';
+        th.style.width = '8%';
+        th.innerHTML = '<div class="drv-table-header-container"><div><span>Clock</span></div></div>';
+        dateTh.after(th);
+      }
+      for (const tr of table.tBodies[0]?.rows || []) {
+        const cells = own(tr.cells);
+        const dateTd = cells[dateCol];
+        if (!dateTd || cells.length < 3) continue; // skip virtual-scroll spacer rows
+        let td = dateTd.nextElementSibling;
+        if (!td?.classList.contains('cfm-clock')) {
+          td = document.createElement('td');
+          td.className = 'cfm-clock';
+          dateTd.after(td);
+        }
+        const stationText = cells[stationCol]?.textContent.trim();
+        const date = isoFromText(dateTd.textContent);
+        if (!date) continue;
+        Promise.all([clocksFor(date), stationIdByText()]).then(([map, ids]) => {
+          const u = map.get(ids.get(stationText)) || (map.size === 1 ? [...map.values()][0] : null);
+          setLabel(td, clockLabel(u));
+        });
+      }
+    }
+  };
+
+  const fix = () => {
+    fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
+    patchClashes(); patchWarnings(); colourBreaks();
+  };
+  let queued = false;
+  new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; fix(); });
+  }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  fix();
+})();

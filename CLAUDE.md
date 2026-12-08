@@ -1,0 +1,53 @@
+# Notes for Claude
+
+Userscripts for the Drive scheduling web app (`https://cfm.drive.software`). **This repo is public**: never commit captured API data, client/advertiser names, staff names, session ids or screenshots. The user does all git commits — don't commit or push.
+
+## Debug workflow
+
+1. Launch a separate Edge profile with remote debugging (the user logs in once; the profile keeps the login):
+   ```powershell
+   Start-Process "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" -ArgumentList '--remote-debugging-port=9222',"--user-data-dir=$env:USERPROFILE\.edge-debug-profile",'--no-first-run','https://cfm.drive.software/'
+   ```
+   Check it's up: `http://127.0.0.1:9222/json/version`. No Node on this machine; use Python 3 + `websocket-client` (installed).
+2. `python tools/cdp_monitor.py` (run in background) logs clicks, hash navigations and API calls to `tools/captures/` (git-ignored). Use it while the user demonstrates what they mean.
+3. `python tools/cdp_eval.py snippet.js [tab-filter]` runs JS in the page. Put snippets in `scratch/` (git-ignored).
+4. Testing a script change: re-evaluating the userscript in an already-patched tab stacks multiple MutationObservers and old patches fight new ones. Reload the tab (`Page.reload` over CDP), then evaluate the script once. Background tabs don't render the virtualised tables (`visibilityState === 'hidden'`); bring the tab forward with `Target.activateTarget` briefly and tell the user first.
+
+## How Drive's front end works
+
+- **Aurelia 1** app. Any custom element's view-model: `el.au.controller.viewModel`. Repeated `<tr>` rows have no VM; map rows to data by index (they render in the same order as the array).
+- **Redux-style store** on VMs as `vm._store` (`getState`, `dispatch`, `subscribe`). VMs subscribe in `attached()` and call `sync()` on every store change, which reads `vm._selector.*`.
+- **Selectors are reselect v5**: each has `.dependencies` (the real array the selector reads, so swapping an element re-routes it), `.resultFunc`, `.clearCache()`. Selector instances are shared singletons between components.
+- Hash routes: selector `#/ad-logs`, a log `#/ad-logs/YYYYMMDD-<stationId>/ad-log`.
+- API: `POST /api/query/ad-logs/search {date, branchIds}`, `POST /api/query/ad-logs/load {date, stationId}` → `{spots[], adBreaks[], adLog}`; `GET /api/query/reference-data` (staff incl. voices, stations `{id, code, description}`, inventory types…). Plain `fetch` from the page works (cookie auth, no token needed).
+- **Ad clock (log template) per day**: not in the ad log load. `POST /api/query/adclock/usage` (read-only; used by the Replace Ad Clocks screen). Body `{date, brandId, stationId, mondays…sundays: true}` for one day (stationId null = all stations) or `{startDate, endDate, branchId, adClockId, brandId, stationId, mondays…sundays}` for a range. Returns `[{date, stationId, branchId, brandId, networkClock: {id, code, description}, breakOutClock: {…} | null, rescheduleRequestedDateTime}]`. Some days (e.g. Sundays) have a break-out clock as well.
+- Shell tabs (`shell-tabs a[href^="#/ad-logs/"]`) hold the ad log header; `href` gives date + station id. While a log tab is open, navigating to `#/ad-logs` bounces back to it, so test the selector in a separate browser tab.
+
+### Ad log screen pieces
+
+| Element | Notes |
+|---|---|
+| `.title span.small` | Tab header text `CFM - 03 Dec 2026` (text node edited in place). |
+| `table.drv-table` with `th[data-key="date"]` | Ad log selector; date cell is `td > span.center-align`. |
+| `ad-log-warnings` | Left warnings panel. VM: `warning` ({id, description}), `adBreaks`, `sync()`. Selector `vm._selector.adBreaks` deps: `[0] adLogId, [1] getAdBreaksMap (raw breaks with inventoryTypeCodes), [2] scheduleSpots, [3] merged warnings, [4] warning-filter map`. Warning ids: 1 All, 2 Empty (under), 3 Clashes, 4 Outside Time, 5 Over Allocated, 6 Missing Audio, 7 Outside Line Type. |
+| `ad-log-break-summary` | One row in the warnings panel (`adBreak.*Status` strings). |
+| `ad-log-placed-spots` | Main log. One `<tbody>` per break: first `<tr>` holds `ad-log-break`, then `tr.ad-log-placed-spot-row` per spot. |
+| `ad-log-break` | VM `adBreak`: `breakTime, codes` (inventory types, e.g. `"STD, PROMO, TRB"`), `spots[]` (spotId, mainVoiceCode, …), `underBookedStatus`, `overBookedStatus`, `clashStatus`, `placedOutsideStatus`, `outsideLineTypeStatus`, `audioStatus`. |
+
+Per-break warnings come from two `buildWarnings` selectors (saved log, and drag-preview "spot intention"), merged by the warnings selector at `deps[3]`. Each item: `adBreakTime, underBookedSeconds, overBookedSeconds, overBookedCount, placedOutsideSpotIds, outsideLineTypeSpotIds, advertiserClashSpotIds, contentClashSpotIds, voiceClashSpotIds, audioSpotIds`. Both the warnings panel and the main log (via `extractAdBreaks`) read them, which is why the TRB-VOICE filter wraps them in the selector graph rather than post-processing one view. Their `dependencies[1]` is the spot list (has `mainVoiceId`).
+
+Drive's CSS colour vars: `--drv-under-booked-color` orange, `--drv-over-booked-color` red, `--drv-lightskyblue` (audio), `--drv-clash-color` yellow. Drive's spot-row warning rules are `.ad-log-placed-spot-row:not(.dragging).warning-*` (specificity 0,3,0); keep our tints below that so Drive's highlights win.
+
+## Decisions the user has made
+
+- Under/over/clash warnings only apply to breaks whose inventory type list **contains** `STD` (mixed types like `STD, PROMO, TRB` count).
+- Warnings list: show all STD breaks (even with no warnings); hide non-STD breaks unless they have missing audio, and then show only the audio badge.
+- Missing audio always flags, on any break type.
+- Voice clashes where the voice is `TRB-VOICE` are not clashes (matched by code via reference-data staff, not id).
+- Main log colouring goes on the **spot rows**, not the break header. Green = STD break with no warnings; orange/red = STD under/over; missing audio = only the affected spot, light blue. Clash/outside-time breaks get no tint (Drive highlights those spots itself).
+- Keep `@name`/`@namespace` unchanged so the installed script updates in place.
+- Ad clock shown in both places: on a second, smaller line under the date in the tab header (inline it overflowed the tab) and as a "Clock" column after Date in the selector. Code shown, description in the hover tooltip; break-out clock appended as `NETWORK + BREAKOUT`. Cached 5 min per date.
+
+## Untested
+
+- Over-filled (red) tint: no over-filled break existed in the test log.

@@ -1,0 +1,27 @@
+# Drive User Scripts
+
+Userscripts (Tampermonkey / Violentmonkey) that tweak the ad log screens in the Drive scheduling app.
+
+## drive-header-weekday.user.js
+
+| Area | What it does |
+|---|---|
+| Ad log tab header | `CFM - 03 Dec 2026` → `CFM - Thu 03 Dec 2026` |
+| Ad log selector | Date column shows the weekday too |
+| Ad clock (log template) | Shown under the date in the ad log tab header and in a new "Clock" column in the selector. Hover for the description. Days with a break-out clock show both (`WEEKENDS_MEDIUM + …`). |
+| Warnings list | Under-filled, over-filled and clash warnings only count on breaks whose inventory type includes `STD`. Non-STD breaks are left out of the list unless a spot in them is missing audio (then only that badge shows). |
+| Clashes (everywhere) | Voice clashes between spots voiced by `TRB-VOICE` are ignored: warnings list, break badges, spot-row highlight and drag preview. Advertiser/content clashes still count. |
+| Main log colours | STD break spot rows: light green = filled and on time with no warnings, light orange = under-filled, light red = over-filled. Spots missing audio are light blue individually. Drive's own spot highlights (clash, outside time, search hit, hover, drag) still show on top. |
+
+### Install
+
+Open the raw `drive-header-weekday.user.js` file with Tampermonkey/Violentmonkey installed, or paste it into a new script. Change `@match` if your Drive instance is on a different host.
+
+### Configure
+
+- `IGNORE_VOICE_CODES` – voice codes whose clashes are ignored (default `['TRB-VOICE']`).
+- Colours are in the `style.textContent` block under "Main log".
+
+## Development
+
+See [CLAUDE.md](CLAUDE.md) for how the Drive front end is put together and how the scripts hook into it, and `tools/` for the browser debugging helpers.
