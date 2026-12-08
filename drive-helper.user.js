@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Drive header weekday
+// @name         Drive Helper
 // @namespace    cfm
-// @version      1.3
-// @description  Ad log tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring
+// @version      1.5
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date defaults, auto-approve uploaded media
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -307,9 +307,60 @@
     }
   };
 
+  // ---- New Audio dialog: prefill Start = today, End = today + 1 year ----
+  // Drive opens it with both dates blank. We go through the dialog's own handlers so the store updates
+  // and endDateChanged() fills Kill Date (end + killDateDelay) exactly as if the user picked the date.
+  // Dates are js-joda LocalDates, loaded from Drive's AMD loader.
+  const prefilled = new WeakSet();
+  const prefillNewAudio = () => {
+    for (const p of document.querySelectorAll('ux-dialog drv-date-picker')) {
+      const vm = (p.au?.controller?.boundProperties || [])
+        .map(b => b.binding?.source?.bindingContext).find(c => c?._addAudioCommand && c.endDateChanged);
+      if (!vm || prefilled.has(vm) || !vm.preview) continue;
+      prefilled.add(vm);
+      if (vm.preview.startDate || vm.preview.endDate) continue; // opened with dates already (e.g. a copy)
+      window.require(['@js-joda/core'], ({ LocalDate }) => {
+        const today = LocalDate.now();
+        if (!vm.preview.startDate) vm.changed({ stopPropagation() {} }, { startDate: today });
+        if (!vm.preview.endDate) vm.endDateChanged(today.plusYears(1));
+      });
+    }
+  };
+
+  // ---- Audio screen: approve media automatically after a successful upload ----
+  // Wraps Drive's StoreMediaCommand (UPLOAD MEDIA). If the upload completed, runs Drive's own
+  // ApproveMediaCommand - same API call and store update as clicking the "Media Approved" button.
+  // Only on the Audio workspace (#/audio/...); the Producer board uses the same command and is left alone.
+  if (typeof window.require === 'function') {
+    window.require([
+      'drive-creative/dist/features/_shared/store-media-command',
+      'drive-creative/dist/features/_shared/approve-media-command',
+      'drive-creative/dist/features/_shared/actions',
+    ], ({ StoreMediaCommand }, { ApproveMediaCommand }, { storeMedia }) => {
+      const proto = StoreMediaCommand?.prototype;
+      if (!proto || proto.__cfmAutoApprove) return;
+      proto.__cfmAutoApprove = true;
+      const orig = proto.execute;
+      proto.execute = async function (audioId) {
+        if (!location.hash.startsWith('#/audio/')) return orig.apply(this, arguments);
+        // Run the upload against a per-call view of the store that notes the "completed" action
+        // (the command swallows errors, so that action is the only success signal).
+        const store = this._store;
+        let stored = false;
+        const spyStore = Object.create(store, { dispatch: { value: action => {
+          if (storeMedia.completed.match(action) && action.payload?.audioId === audioId) stored = true;
+          return store.dispatch(action);
+        } } });
+        const result = await orig.apply(Object.create(this, { _store: { value: spyStore } }), arguments);
+        if (stored) await new ApproveMediaCommand(store, this._http).execute(audioId);
+        return result;
+      };
+    }, () => {});
+  }
+
   const fix = () => {
     fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
-    patchClashes(); patchWarnings(); colourBreaks();
+    patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio();
   };
   let queued = false;
   new MutationObserver(() => {

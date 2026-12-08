@@ -15,6 +15,9 @@ Userscripts for the Drive scheduling web app (`https://cfm.drive.software`). **T
 
 ## How Drive's front end works
 
+- Drive's own modules (e.g. `@js-joda/core` for its `LocalDate`s) load through its AMD loader: `window.require(['@js-joda/core'], j => ...)` (async; the sync form throws).
+- Dialogs render under `ux-dialog`. A dialog's VM can be reached from a bound child element: `el.au.controller.boundProperties[i].binding.source.bindingContext`.
+
 - **Aurelia 1** app. Any custom element's view-model: `el.au.controller.viewModel`. Repeated `<tr>` rows have no VM; map rows to data by index (they render in the same order as the array).
 - **Redux-style store** on VMs as `vm._store` (`getState`, `dispatch`, `subscribe`). VMs subscribe in `attached()` and call `sync()` on every store change, which reads `vm._selector.*`.
 - **Selectors are reselect v5**: each has `.dependencies` (the real array the selector reads, so swapping an element re-routes it), `.resultFunc`, `.clearCache()`. Selector instances are shared singletons between components.
@@ -45,8 +48,11 @@ Drive's CSS colour vars: `--drv-under-booked-color` orange, `--drv-over-booked-c
 - Missing audio always flags, on any break type.
 - Voice clashes where the voice is `TRB-VOICE` are not clashes (matched by code via reference-data staff, not id).
 - Main log colouring goes on the **spot rows**, not the break header. Green = STD break with no warnings; orange/red = STD under/over; missing audio = only the affected spot, light blue. Clash/outside-time breaks get no tint (Drive highlights those spots itself).
-- Keep `@name`/`@namespace` unchanged so the installed script updates in place.
+- Script renamed from "Drive header weekday" to "Drive Helper" (file `drive-helper.user.js`). Keep `@name`/`@namespace` unchanged from now on so installs update in place (userscript managers key scripts on name + namespace).
 - Ad clock shown in both places: on a second, smaller line under the date in the tab header (inline it overflowed the tab) and as a "Clock" column after Date in the selector. Code shown, description in the hover tooltip; break-out clock appended as `NETWORK + BREAKOUT`. Cached 5 min per date.
+
+- New Audio dialog (`#/audio/browse` → NEW AUDIO): VM has `_addAudioCommand`, `preview`, `changed(evt, delta)`, `endDateChanged(LocalDate)` (also sets killDate = end + `killDateDelay`, default 10). Reducer opens with start/end null. We prefill start = today, end = today + 1 year only when both are blank.
+- Auto-approve media: wraps `StoreMediaCommand.prototype.execute` (module `drive-creative/dist/features/_shared/store-media-command`, loaded via AMD `require`). Success = `storeMedia.completed` dispatched (the command swallows errors), detected via a per-call `Object.create` view of the store, not by patching the shared store. Then runs `new ApproveMediaCommand(store, http).execute(audioId)` (`POST /api/scheduling/audio/approve {audioId}`). Limited to `#/audio/...`; the Producer board also uses StoreMediaCommand and is deliberately excluded (pending the user's call).
 
 ## Untested
 
