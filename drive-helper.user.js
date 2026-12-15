@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Drive Helper
 // @namespace    cfm
-// @version      1.6
-// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media
+// @version      1.7
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -372,9 +372,133 @@
     }, () => {});
   }
 
+  // ---- Contracts / Clients search: "Hide TRB" checkbox ----
+  // TRB (The Radio Bureau) contracts and clients are the ones whose code starts with "T_".
+  // Drive's searches return at most 200 rows, and most of those are TRB, so hiding them on screen alone
+  // leaves few rows. While the box is ticked we also ask the server to leave TRB out:
+  //  - Contracts: TRB contracts are exactly the TRB sales channel, so the search runs once per other
+  //    sales channel (each with its own 200 cap) and the results are merged.
+  //  - Clients: TRB clients have no branch, so the search is limited to the branch (Drive's own Advanced
+  //    "Branch" filter, which the API takes as branchId). Only done when there is a single branch.
+  // A filter the user picked under Advanced always wins. On top of that, drv-grid's dataChanged() copies
+  // its bound data into dataInternal and sorts it; we drop any remaining TRB rows from that copy.
+  // The checkbox is plain DOM shaped like Drive's <drv-checkbox> so it picks up the same styling.
+  // Choice remembered per screen.
+  const refData = store => store?.getState?.()?.['drive-controls/reference-data'] || {};
+
+  const patchContractSearch = cmd => {
+    const proto = Object.getPrototypeOf(cmd);
+    if (proto.__cfmHideTrb || typeof proto.performSearch !== 'function') return;
+    proto.__cfmHideTrb = true;
+    const orig = proto.performSearch;
+    proto.performSearch = function (params) {
+      const channels = Object.values(refData(this._store).salesChannels || {}).filter(c => c?.code !== 'TRB');
+      if (!hideTrb('contract-browse-grid') || params?.salesChannel || !channels.length) return orig.apply(this, arguments);
+      const query = this.getQuery(params);
+      const reqs = channels.map(c => this._http.post('/api/query/contracts/search', { ...query, salesChannelId: c.id }));
+      const merged = Promise.all(reqs).then(rs => {
+        const aborted = rs.find(r => r?.responseType === 'abort');
+        if (aborted) return aborted;
+        const seen = new Set();
+        const content = rs.flatMap(r => r?.content || []).filter(x => !seen.has(x.id) && seen.add(x.id));
+        return { ...rs[0], content };
+      });
+      merged.abort = () => reqs.forEach(r => r.abort?.()); // Drive aborts the previous search on a new one
+      return merged;
+    };
+  };
+
+  const patchClientSearch = cmd => {
+    const proto = Object.getPrototypeOf(cmd);
+    if (proto.__cfmHideTrb || typeof proto.getQuery !== 'function') return;
+    proto.__cfmHideTrb = true;
+    const orig = proto.getQuery;
+    proto.getQuery = function () {
+      const query = orig.apply(this, arguments);
+      const branches = Object.values(refData(this._store).branches || {});
+      if (hideTrb('client-browse-grid') && query && query.branchId == null && branches.length === 1) {
+        query.branchId = branches[0].id;
+      }
+      return query;
+    };
+  };
+
+  const TRB_GRIDS = {
+    'contract-browse-grid': { // after "Include Finished Contracts"
+      anchor: '.drv-checkbox-filters > drv-checkbox:last-of-type',
+      patch: patchContractSearch, search: vm => vm.doSearch?.() },
+    'client-browse-grid': {   // after "Include Inactive"
+      // The search bar is a 3-column grid (button, search, checkbox), so a 4th item wraps onto a new row.
+      // Group the checkboxes in a .drv-checkbox-filters box, as Contracts does (Drive styles
+      // #client-browse .drv-checkbox-filters as flex already).
+      anchor: '#client-browse .drv-search-section drv-checkbox:not(.cfm-hide-trb)', wrap: true,
+      patch: patchClientSearch, search: vm => vm.executeSearch?.() },
+  };
+  const isTrb = row => typeof row?.code === 'string' && row.code.startsWith('T_');
+  const trbKey = gridId => `cfm-hide-trb-${gridId}`;
+  const hideTrb = gridId => { try { return localStorage.getItem(trbKey(gridId)) === '1'; } catch { return false; } };
+  // The screen's VM (owns _searchCommand), reached through the grid's data binding.
+  const screenVm = grid => (grid?.au?.controller?.boundProperties || [])
+    .map(b => b.binding?.source?.bindingContext).find(c => c?._searchCommand);
+
+  const patchGridProto = gvm => {
+    const proto = Object.getPrototypeOf(gvm);
+    if (proto.__cfmHideTrb) return;
+    proto.__cfmHideTrb = true;
+    const orig = proto.dataChanged;
+    proto.dataChanged = function () {
+      orig.apply(this, arguments);
+      const id = this._element?.id;
+      if (id in TRB_GRIDS && hideTrb(id) && Array.isArray(this.dataInternal)) {
+        this.dataInternal = this.dataInternal.filter(r => !isTrb(r));
+      }
+    };
+  };
+
+  const addTrbCheckboxes = () => {
+    for (const [gridId, screen] of Object.entries(TRB_GRIDS)) {
+      const grid = document.getElementById(gridId);
+      const gvm = grid?.au?.controller?.viewModel;
+      if (!gvm || typeof gvm.dataChanged !== 'function') continue;
+      if (!Object.getPrototypeOf(gvm).__cfmHideTrb) {
+        patchGridProto(gvm);
+        if (hideTrb(gridId) && Array.isArray(gvm.data)) gvm.dataChanged(); // results already on screen
+      }
+      const svm = screenVm(grid);
+      if (svm && !Object.getPrototypeOf(svm._searchCommand).__cfmHideTrb) {
+        screen.patch(svm._searchCommand);
+        // the screen's first search ran before we were here; redo it without TRB
+        if (hideTrb(gridId)) screen.search(svm);
+      }
+      const anchor = document.querySelector(screen.anchor);
+      if (!anchor || anchor.parentElement.querySelector(':scope > .cfm-hide-trb')) continue;
+      if (screen.wrap && !anchor.parentElement.classList.contains('drv-checkbox-filters')) {
+        const group = document.createElement('div');
+        group.className = 'drv-checkbox-filters';
+        anchor.before(group);
+        group.appendChild(anchor); // moving Drive's element keeps its bindings
+      }
+      const box = document.createElement('drv-checkbox');
+      box.className = 'cfm-hide-trb';
+      box.title = 'Hide TRB (The Radio Bureau) entries, i.e. codes starting with T_';
+      box.innerHTML = '<label><input type="checkbox"><div class="checkbox-content">Hide TRB</div></label>';
+      const input = box.querySelector('input');
+      input.checked = hideTrb(gridId);
+      input.addEventListener('change', () => {
+        try { localStorage.setItem(trbKey(gridId), input.checked ? '1' : '0'); } catch {}
+        const g = document.getElementById(gridId);
+        const vm = g?.au?.controller?.viewModel;
+        if (vm && Array.isArray(vm.data)) vm.dataChanged(); // instant, from what's loaded
+        const svm = screenVm(g);
+        if (svm) screen.search(svm); // then fetch again with/without TRB at the server
+      });
+      anchor.after(box);
+    }
+  };
+
   const fix = () => {
     fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
-    patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio();
+    patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio(); addTrbCheckboxes();
   };
   let queued = false;
   new MutationObserver(() => {
