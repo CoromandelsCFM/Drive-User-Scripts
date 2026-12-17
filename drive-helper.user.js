@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Drive Helper
 // @namespace    cfm
-// @version      1.7
-// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients
+// @version      1.8
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -496,9 +496,127 @@
     }
   };
 
+  // ---- Contracts search: "Approve TRB Rates" button ----
+  // Gives the rate approval on every TRB contract waiting for one - the same call Drive makes when you
+  // tick the rate approval on a contract's header and SAVE. Only rate approvals; debtor / charge line
+  // approvals are left for a person. Uses the same search the list does (cancelled excluded, finished
+  // and proposals not included), filtered by Drive's own "rate approval required" flag.
+  // The search bar is a 3-column grid, so the button shares NEW CONTRACT's cell in a flex row.
+  const findTrbRatePending = async () => {
+    const r = await fetch('/api/query/contracts/search', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ searchText: '', includeCancelledContracts: true, includeProposals: false,
+                             recentLiveContracts: false, includeFinishedContracts: false,
+                             accountManagerBranchIds: [], stationBranchIds: [], advertiser: null,
+                             includeRateViolation: true }),
+    });
+    if (!r.ok) throw new Error(`search failed (HTTP ${r.status})`);
+    return (await r.json()).filter(c => isTrb(c) && c.hasRateViolation && !c.cancelled && !c.isProposal);
+  };
+
+  // Progress panel: fixed card at the top of the page with a bar, count and current contract.
+  // Bar uses the button's own text colour (Drive's accent blue). When finished it shows the summary
+  // and any failures, and stays until closed.
+  const progressPanel = (accent, total) => {
+    const el = document.createElement('div');
+    el.className = 'cfm-progress';
+    el.style.cssText = 'position: fixed; top: 70px; left: 50%; transform: translateX(-50%); z-index: 10000;' +
+      'width: 420px; max-width: calc(100vw - 32px); box-sizing: border-box; padding: 16px 18px;' +
+      'background: #fff; color: #333; border-radius: 6px; box-shadow: 0 6px 24px rgba(0,0,0,.25); font-size: 14px;';
+    el.innerHTML = `
+      <div class="cfm-p-title" style="font-weight: 600; margin-bottom: 10px;">Approving TRB rates</div>
+      <div style="height: 10px; background: #e4e4e4; border-radius: 5px; overflow: hidden;">
+        <div class="cfm-p-bar" style="height: 100%; width: 0; background: ${accent}; transition: width .2s;"></div>
+      </div>
+      <div class="cfm-p-count" style="margin-top: 8px;">0 of ${total}</div>
+      <div class="cfm-p-now" style="margin-top: 2px; font-size: 12px; opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div>
+      <div class="cfm-p-failed" style="margin-top: 8px; font-size: 12px; color: #c62828; white-space: pre-line; max-height: 150px; overflow: auto;"></div>
+      <div style="text-align: right; margin-top: 10px;">
+        <button class="cfm-p-close" style="display: none; padding: 5px 14px; border: 1px solid ${accent}; color: ${accent};
+          background: #fff; border-radius: 4px; cursor: pointer;">Close</button>
+      </div>`;
+    const $ = s => el.querySelector(s);
+    $('.cfm-p-close').addEventListener('click', () => el.remove());
+    document.body.appendChild(el);
+    return {
+      step(done, contract) {
+        $('.cfm-p-bar').style.width = `${(done / total) * 100}%`;
+        $('.cfm-p-count').textContent = `${done} of ${total}`;
+        $('.cfm-p-now').textContent = contract ? `${contract.code}  ${contract.descriptionAdvertiser || ''}` : '';
+      },
+      fail(text) { $('.cfm-p-failed').textContent += `${$('.cfm-p-failed').textContent ? '\n' : 'Failed:\n'}${text}`; },
+      finish(ok) {
+        $('.cfm-p-title').textContent = ok === total ? 'TRB rates approved' : 'TRB rate approvals finished';
+        $('.cfm-p-count').textContent = `Rate approved on ${ok} of ${total} contract${total > 1 ? 's' : ''}.`;
+        $('.cfm-p-now').textContent = '';
+        $('.cfm-p-close').style.display = '';
+      },
+    };
+  };
+
+  const approveTrbRates = async btn => {
+    const label = btn.querySelector('div');
+    const setLabel = t => { label.textContent = t; };
+    const accent = getComputedStyle(btn).color; // read before disabling, which greys it
+    btn.disabled = true;
+    try {
+      setLabel('CHECKING…');
+      const list = await findTrbRatePending();
+      if (!list.length) { alert('No TRB contracts are waiting on a rate approval.'); return; }
+      const names = list.slice(0, 15).map(c => `${c.code}  ${c.descriptionAdvertiser || ''}`).join('\n');
+      const more = list.length > 15 ? `\n…and ${list.length - 15} more` : '';
+      if (!confirm(`Give the rate approval on ${list.length} TRB contract${list.length > 1 ? 's' : ''}?\n\n${names}${more}`)) return;
+      document.querySelector('.cfm-progress')?.remove(); // an earlier run's summary
+      const panel = progressPanel(accent, list.length);
+      let failed = 0;
+      for (const [i, c] of list.entries()) {
+        setLabel(`APPROVING ${i + 1}/${list.length}`);
+        panel.step(i, c);
+        try {
+          const res = await fetch('/api/contract-approvals/approve', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ contractId: c.id, approveDebtorViolation: false, approveRateViolation: true,
+                                   approveChargeLineViolation: false }),
+          });
+          if (!res.ok) { failed++; panel.fail(`${c.code} (HTTP ${res.status})`); }
+        } catch (e) { failed++; panel.fail(`${c.code} (${e.message})`); }
+      }
+      panel.step(list.length);
+      panel.finish(list.length - failed);
+    } catch (e) {
+      alert(`Approve TRB Rates: ${e.message}`);
+    } finally {
+      setLabel('APPROVE TRB RATES');
+      btn.disabled = false;
+      const svm = screenVm(document.getElementById('contract-browse-grid'));
+      svm?.doSearch?.(); // refresh the list (approval flags)
+    }
+  };
+
+  const addApproveTrbButton = () => {
+    const newBtn = document.querySelector('#contract-browse .drv-search-section > drv-outline-button, ' +
+                                          '#contract-browse .drv-search-section > .cfm-btn-row > drv-outline-button:not(.cfm-approve-trb)');
+    if (!newBtn || newBtn.parentElement.querySelector(':scope > .cfm-approve-trb')) return;
+    let row = newBtn.parentElement;
+    if (!row.classList.contains('cfm-btn-row')) {
+      row = document.createElement('div');
+      row.className = 'cfm-btn-row';
+      row.style.cssText = 'display: flex; gap: 10px; align-items: center;';
+      newBtn.before(row);
+      row.appendChild(newBtn); // moving Drive's element keeps its bindings
+    }
+    const wrap = document.createElement('drv-outline-button');
+    wrap.className = 'cfm-approve-trb';
+    wrap.title = 'Give the rate approval on every TRB (T_) contract waiting for one';
+    wrap.innerHTML = '<button><span class="fa-sharp fa-light fa-check-double" aria-hidden="true"></span><div>APPROVE TRB RATES</div></button>';
+    const btn = wrap.querySelector('button');
+    btn.addEventListener('click', () => approveTrbRates(btn));
+    row.appendChild(wrap);
+  };
+
   const fix = () => {
     fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
-    patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio(); addTrbCheckboxes();
+    patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio(); addTrbCheckboxes(); addApproveTrbButton();
   };
   let queued = false;
   new MutationObserver(() => {
