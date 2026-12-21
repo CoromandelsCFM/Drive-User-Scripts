@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Drive Helper
 // @namespace    cfm
-// @version      1.8
-// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button
+// @version      1.9
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button, previous/next day arrows on ad logs, block export of short STD breaks
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -614,9 +614,159 @@
     row.appendChild(wrap);
   };
 
+  // ---- Ad log screen: previous / next day arrows ----
+  // Two icon buttons after the open log tabs in the section bar (same element Drive uses for the search
+  // icon, so they pick up its styling). Opening another day the normal way adds a second tab, so the
+  // arrows replace the current one: navigate to the same station's log for the day before/after (the
+  // same as clicking it in the selector, which only navigates), then close the old tab through the
+  // section's own close(), which also clears that log's state. Days with no log (the search API returns
+  // nothing for the station) would open an empty log screen, so those just show a short note.
+  const LOG_ROUTE = /^#\/ad-logs\/(\d{4})(\d{2})(\d{2})-(\d+)\/([\w-]+)/;
+  const ymd = d => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const dayLabel = d => d.toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short' });
+  const stepTarget = delta => {
+    const m = location.hash.match(LOG_ROUTE);
+    if (!m) return null;
+    const date = new Date(+m[1], +m[2] - 1, +m[3] + delta);
+    return { m, date, stationId: +m[4], route: m[5],
+             oldUrl: `#/ad-logs/${m[1]}${m[2]}${m[3]}-${m[4]}/${m[5]}`,
+             newUrl: `#/ad-logs/${ymd(date)}-${m[4]}/${m[5]}` };
+  };
+  const sectionVm = () => (document.querySelector('section-nav > shell-tabs')?.au?.controller?.boundProperties || [])
+    .map(b => b.binding?.source?.bindingContext).find(c => typeof c?.close === 'function' && Array.isArray(c.tabs));
+
+  let stepping = false;
+  const stepDay = async (delta, box) => {
+    const t = stepTarget(delta);
+    if (!t || stepping) return;
+    stepping = true;
+    const msg = box.querySelector('.cfm-day-msg');
+    try {
+      const iso = `${t.date.getFullYear()}-${String(t.date.getMonth() + 1).padStart(2, '0')}-${String(t.date.getDate()).padStart(2, '0')}`;
+      const logs = await fetch('/api/query/ad-logs/search', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: iso, branchIds: [] }),
+      }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+      if (Array.isArray(logs) && !logs.some(l => l.stationId === t.stationId)) {
+        msg.textContent = `No log for ${dayLabel(t.date)}`;
+        clearTimeout(msg._t);
+        msg._t = setTimeout(() => { msg.textContent = ''; }, 2500);
+        return;
+      }
+      const vm = sectionVm();
+      const oldTab = vm?.tabs.find(tab => tab.url === t.oldUrl);
+      location.hash = t.newUrl;
+      // wait for Drive to open (or switch to) the new day's tab, then close the old one
+      for (let i = 0; i < 50 && !sectionVm()?.tabs.some(tab => tab.url === t.newUrl && tab.active); i++) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+      const vmNow = sectionVm();
+      if (oldTab && vmNow?.tabs.some(tab => tab.url === t.newUrl && tab.active)) {
+        const stillOpen = vmNow.tabs.find(tab => tab.id === oldTab.id);
+        if (stillOpen) vmNow.close(stillOpen.id); // takes the tab id ("20261221-1_ad-log")
+      }
+    } finally {
+      stepping = false;
+    }
+  };
+
+  const addLogDayArrows = () => {
+    const tabs = document.querySelector('section-nav > shell-tabs');
+    const box = document.querySelector('section-nav > .cfm-day-arrows');
+    if (!tabs || !LOG_ROUTE.test(location.hash)) { box?.remove(); return; }
+    let el = box;
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'cfm-day-arrows';
+      el.style.cssText = 'display: flex; align-items: center; gap: 6px; margin-left: 10px; align-self: center;';
+      const arrow = (delta, icon) => {
+        const link = document.createElement('section-nav-icon-route-link');
+        link.style.margin = '0'; // Drive's own margin is for the search icon's spacing; the box gap handles ours
+        link.innerHTML = `<a role="button" tabindex="0" style="cursor: pointer;"><span class="fa-sharp fa-light ${icon}"></span></a>`;
+        const a = link.firstChild;
+        a.dataset.delta = delta;
+        a.addEventListener('click', e => { e.preventDefault(); stepDay(delta, el); });
+        a.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); stepDay(delta, el); } });
+        return link;
+      };
+      const msg = document.createElement('span');
+      msg.className = 'cfm-day-msg';
+      msg.style.cssText = 'color: #f7f7f7; font-size: 13px; white-space: nowrap; margin-left: 4px;';
+      el.append(arrow(-1, 'fa-chevron-left'), arrow(1, 'fa-chevron-right'), msg);
+    }
+    if (el.previousElementSibling !== tabs) tabs.after(el); // keep it right after the tabs
+    for (const a of el.querySelectorAll('a[data-delta]')) {
+      const t = stepTarget(+a.dataset.delta);
+      const title = t ? `${+a.dataset.delta < 0 ? 'Previous' : 'Next'} day (${dayLabel(t.date)})` : '';
+      if (a.title !== title) a.title = title;
+    }
+  };
+
+  // ---- Ad log EXPORT: block short STD breaks ----
+  // STD breaks at :20, :30 and :45 past the hour must carry at least 45 seconds of spots (3 x 15s, or
+  // 30s + 15s). If any has some spots but less than that, EXPORT is blocked and Drive's own confirmation
+  // dialog lists them. Empty breaks are allowed (no break plays). Checked against the saved log from the
+  // server (the same data export uses), not the screen. If the check itself can't run, export is
+  // blocked too, so a short break can't slip through on a network hiccup.
+  const MIN_BREAK_SECONDS = 45;
+  const MIN_BREAK_MINUTES = [20, 30, 45];
+
+  const shortBreaks = async adLogId => {
+    const m = String(adLogId).match(/^(\d{4})(\d{2})(\d{2})-(\d+)$/);
+    if (!m) throw new Error(`unrecognised ad log id "${adLogId}"`);
+    const r = await fetch('/api/query/ad-logs/load', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date: `${m[1]}-${m[2]}-${m[3]}`, stationId: +m[4] }),
+    });
+    if (!r.ok) throw new Error(`loading the log failed (HTTP ${r.status})`);
+    const { adBreaks = [], spots = [] } = await r.json();
+    const seconds = new Map(); // breakTime -> total spot length
+    for (const s of spots) seconds.set(s.scheduleTime, (seconds.get(s.scheduleTime) || 0) + (+s.length || 0));
+    return adBreaks
+      .filter(b => isStd(b.inventoryTypeCodes) && MIN_BREAK_MINUTES.includes(+String(b.breakTime).split(':')[1]))
+      .map(b => ({ time: String(b.breakTime).slice(0, 5), total: seconds.get(b.breakTime) || 0 }))
+      .filter(b => b.total > 0 && b.total < MIN_BREAK_SECONDS);
+  };
+
+  const showDriveDialog = (store, title, message) => new Promise(done => {
+    window.require(['drive-common/features/confirmation-dialog/actions'], ({ actions }) => {
+      store.dispatch(actions.openDialog({ title, message, confirmLabel: 'OK', buttons: 'Confirm' }));
+      done();
+    }, () => { alert(`${title}\n\n${message}`); done(); });
+  });
+
+  const patchExport = () => {
+    const btn = [...document.querySelectorAll('#ad-log-workspace-footer drv-outline-button')]
+      .find(e => e.textContent.trim() === 'EXPORT');
+    const vm = (btn?.au?.controller?.boundProperties || [])
+      .map(b => b.binding?.source?.bindingContext).find(c => c?._exportAdLogCommand);
+    if (!vm) return;
+    const proto = Object.getPrototypeOf(vm);
+    if (proto.__cfmExportCheck || typeof proto.export !== 'function') return;
+    proto.__cfmExportCheck = true;
+    const orig = proto.export;
+    proto.export = async function () {
+      let short;
+      try { short = await shortBreaks(this._adLogId); } catch (e) {
+        await showDriveDialog(this._store, 'Export blocked',
+          `Couldn't check the log for short breaks (${e.message}), so it wasn't exported. Try again.`);
+        return;
+      }
+      if (short.length) {
+        await showDriveDialog(this._store, 'Export blocked',
+          `STD breaks at :${MIN_BREAK_MINUTES.join(', :')} need at least ${MIN_BREAK_SECONDS} seconds of spots ` +
+          `(3 x 15s, or 30s + 15s). This log wasn't exported because ${short.length > 1 ? 'these breaks are' : 'this break is'} short:\n\n` +
+          short.map(b => `•  ${b.time}  –  ${b.total}s`).join('\n') + '\n\nFix the break, then export again.');
+        return;
+      }
+      return orig.apply(this, arguments);
+    };
+  };
+
   const fix = () => {
     fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
     patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio(); addTrbCheckboxes(); addApproveTrbButton();
+    addLogDayArrows(); patchExport();
   };
   let queued = false;
   new MutationObserver(() => {
