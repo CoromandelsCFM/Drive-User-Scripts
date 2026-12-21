@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Drive Helper
 // @namespace    cfm
-// @version      1.9
-// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button, previous/next day arrows on ad logs, block export of short STD breaks
+// @version      1.10
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button, previous/next day arrows on ad logs, underfilled STD breaks (red, filter, block export)
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -41,12 +41,52 @@
   // ---- Warnings: clashes / over-allocated / empty (under-booked) only count on STD breaks ----
   const WARN = { empty: 2, clashes: 3, overAllocated: 5 };
   const isStd = codes => String(codes || '').split(',').some(c => c.trim() === 'STD');
-  const cache = new WeakMap(); // selector output -> filtered output, so we hand back stable arrays
+  const cache = new WeakMap(); // selector output -> { [mode]: filtered output }, so we hand back stable arrays
+
+  // ---- Underfilled breaks: STD breaks at :20, :30 and :45 need at least 45s of spots ----
+  // (3 x 15s, or 30s + 15s). A break with some spots but less than that is "underfilled": shown red in
+  // the warnings panel, listed by the "Underfilled" dropdown option, and blocks EXPORT. Empty breaks
+  // don't count (no break plays).
+  const MIN_BREAK_SECONDS = 45;
+  const MIN_BREAK_MINUTES = [20, 30, 45];
+  const needsMinimum = (breakTime, codes) =>
+    isStd(codes) && MIN_BREAK_MINUTES.includes(+String(breakTime).split(':')[1]);
+
+  // From the warnings panel's own selector inputs (live, so it follows edits before they're saved):
+  // deps[1] raw breaks per log (inventoryTypeCodes), deps[2] scheduled spots (scheduleTime, length).
+  // Break/spot times are js-joda LocalTimes; String() gives "14:30". Returns Map breakTime -> seconds.
+  const underfilledMemo = new WeakMap(); // raw breaks array -> { spots, map }
+  const underfilledBreaks = vm => {
+    const state = vm._store.getState();
+    const deps = vm._selector.adBreaks.dependencies;
+    const breaks = (deps[1](state) || {})[vm._adLogId] || [];
+    const spots = deps[2](state) || [];
+    const hit = underfilledMemo.get(breaks);
+    if (hit && hit.spots === spots) return hit.map;
+    const seconds = new Map();
+    for (const s of spots) if (s.scheduleTime) seconds.set(String(s.scheduleTime), (seconds.get(String(s.scheduleTime)) || 0) + (+s.length || 0));
+    const map = new Map();
+    for (const b of breaks) {
+      const t = String(b.breakTime), total = seconds.get(t) || 0;
+      if (needsMinimum(t, b.inventoryTypeCodes) && total > 0 && total < MIN_BREAK_SECONDS) map.set(t, total);
+    }
+    underfilledMemo.set(breaks, { spots, map });
+    return map;
+  };
+
+  // Extra dropdown option. Drive parses warning ids with its own enum, so this one never goes into the
+  // store: picking it selects "All" in Drive and we narrow the list ourselves (per open log).
+  const UNDERFILLED = { id: 'cfm-underfilled', description: 'Underfilled' };
+  const underfilledOn = new Set(); // adLogIds with "Underfilled" picked
 
   const filterBreaks = vm => {
     const list = vm.adBreaks;
     if (!Array.isArray(list)) return list;
-    if (cache.has(list)) return cache.get(list);
+    const onlyUnder = underfilledOn.has(vm._adLogId);
+    const under = onlyUnder ? underfilledBreaks(vm) : null;
+    const mode = onlyUnder ? `u:${[...under.keys()]}` : 'all';
+    const entry = cache.get(list) || {};
+    if (entry[mode]) return entry[mode];
     const state = vm._store.getState();
     const breaksMap = vm._selector.adBreaks.dependencies[1](state) || {};
     const std = new Map((breaksMap[vm._adLogId] || []).map(b => [String(b.breakTime), isStd(b.inventoryTypeCodes)]));
@@ -58,11 +98,13 @@
         return b.audioStatus ? { ...b, underBookedStatus: '', overBookedStatus: '', clashStatus: '',
                                  placedOutsideStatus: '', outsideLineTypeStatus: '' } : null;
       })
-      .filter(b => b && (wid === WARN.empty ? b.underBookedStatus
+      .filter(b => b && (onlyUnder ? under.has(String(b.breakTime))
+                 : wid === WARN.empty ? b.underBookedStatus
                  : wid === WARN.clashes ? b.clashStatus
                  : wid === WARN.overAllocated ? b.overBookedStatus
                  : true));
-    cache.set(list, out);
+    entry[mode] = out;
+    cache.set(list, entry);
     return out;
   };
 
@@ -133,9 +175,66 @@
     const orig = proto.sync;
     proto.sync = function () {
       orig.apply(this, arguments);
-      try { this.adBreaks = filterBreaks(this); } catch (e) { console.warn('[Drive userscript] warning filter failed', e); }
+      try {
+        if (Array.isArray(this.warningOptions) && !this.warningOptions.some(o => o.id === UNDERFILLED.id)) {
+          this.warningOptions = [...this.warningOptions, UNDERFILLED];
+        }
+        if (underfilledOn.has(this._adLogId)) this.warning = UNDERFILLED; // Drive's store says "All"
+        this.adBreaks = filterBreaks(this);
+      } catch (e) { console.warn('[Drive userscript] warning filter failed', e); }
+    };
+    const origSelected = proto.warningSelected;
+    proto.warningSelected = function (option) {
+      if (option?.id === UNDERFILLED.id) {
+        underfilledOn.add(this._adLogId);
+        origSelected.call(this, this.warningOptions.find(o => o.id === 1) || { id: 1 }); // "All" in Drive
+      } else {
+        underfilledOn.delete(this._adLogId);
+        origSelected.apply(this, arguments);
+      }
+      this.sync();
     };
     vm.sync(); // re-run for the instance already on screen
+  };
+
+  // Red highlight + "30s" badge on underfilled breaks in the warnings panel. Rows are reused as the
+  // list changes, so the mark is set or cleared on every pass.
+  const underStyle = document.createElement('style');
+  underStyle.textContent = `
+    ad-log-warnings ad-log-break-summary[data-cfm-underfilled] > div { background: #f3c4c4; }
+    /* beats Drive's "ad-log-break-summary > div span.under-booked-status" (0,1,3), whose shape we borrow */
+    ad-log-warnings ad-log-break-summary > div span.under-booked-status.cfm-underfilled-badge {
+      background: var(--drv-over-booked-color, #d32f2f); color: #fff; }
+  `;
+  document.head.appendChild(underStyle);
+
+  const markUnderfilled = () => {
+    const w = document.querySelector('ad-log-warnings');
+    const vm = w?.au?.controller?.viewModel;
+    if (!vm?._selector?.adBreaks) return;
+    let under;
+    try { under = underfilledBreaks(vm); } catch { return; }
+    for (const el of w.querySelectorAll('ad-log-break-summary')) {
+      const t = el.au?.controller?.viewModel?.adBreak?.breakTime;
+      const sec = t != null ? under.get(String(t)) : undefined;
+      const row = el.firstElementChild;
+      let badge = row?.querySelector(':scope > .cfm-underfilled-badge');
+      if (sec == null) {
+        if ('cfmUnderfilled' in el.dataset) delete el.dataset.cfmUnderfilled;
+        badge?.remove();
+        continue;
+      }
+      if (!('cfmUnderfilled' in el.dataset)) el.dataset.cfmUnderfilled = '';
+      if (!row) continue;
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'under-booked-status cfm-underfilled-badge'; // Drive's badge shape, our colour
+        row.firstElementChild ? row.firstElementChild.after(badge) : row.appendChild(badge);
+      }
+      const text = `${sec}s`, title = `Underfilled: ${sec}s of spots, needs at least ${MIN_BREAK_SECONDS}s. Export is blocked.`;
+      if (badge.textContent !== text) badge.textContent = text;
+      if (badge.title !== title) badge.title = title;
+    }
   };
 
   // ---- Main log: tint each break's spot rows by the break's state ----
@@ -702,14 +801,11 @@
     }
   };
 
-  // ---- Ad log EXPORT: block short STD breaks ----
-  // STD breaks at :20, :30 and :45 past the hour must carry at least 45 seconds of spots (3 x 15s, or
-  // 30s + 15s). If any has some spots but less than that, EXPORT is blocked and Drive's own confirmation
-  // dialog lists them. Empty breaks are allowed (no break plays). Checked against the saved log from the
-  // server (the same data export uses), not the screen. If the check itself can't run, export is
-  // blocked too, so a short break can't slip through on a network hiccup.
-  const MIN_BREAK_SECONDS = 45;
-  const MIN_BREAK_MINUTES = [20, 30, 45];
+  // ---- Ad log EXPORT: block underfilled STD breaks ----
+  // If any break is underfilled (see MIN_BREAK_SECONDS above), EXPORT is blocked and Drive's own
+  // confirmation dialog lists them, with a small "do it anyway" link that exports regardless. Checked against the saved log from the server (the same data
+  // export uses), not the screen. If the check itself can't run, export is blocked too, so a short
+  // break can't slip through on a network hiccup.
 
   const shortBreaks = async adLogId => {
     const m = String(adLogId).match(/^(\d{4})(\d{2})(\d{2})-(\d+)$/);
@@ -723,16 +819,47 @@
     const seconds = new Map(); // breakTime -> total spot length
     for (const s of spots) seconds.set(s.scheduleTime, (seconds.get(s.scheduleTime) || 0) + (+s.length || 0));
     return adBreaks
-      .filter(b => isStd(b.inventoryTypeCodes) && MIN_BREAK_MINUTES.includes(+String(b.breakTime).split(':')[1]))
+      .filter(b => needsMinimum(b.breakTime, b.inventoryTypeCodes))
       .map(b => ({ time: String(b.breakTime).slice(0, 5), total: seconds.get(b.breakTime) || 0 }))
       .filter(b => b.total > 0 && b.total < MIN_BREAK_SECONDS);
   };
 
-  const showDriveDialog = (store, title, message) => new Promise(done => {
-    window.require(['drive-common/features/confirmation-dialog/actions'], ({ actions }) => {
+  // Drive's confirmation dialog (OK only). With `override`, a small "do it anyway" link is added to the
+  // dialog's footer, left of OK; clicking it closes the dialog through OK and then runs override.run().
+  const showDriveDialog = (store, title, message, override) => new Promise(done => {
+    window.require(['drive-common/features/confirmation-dialog/actions'], async ({ actions }) => {
       store.dispatch(actions.openDialog({ title, message, confirmLabel: 'OK', buttons: 'Confirm' }));
+      if (override) {
+        let footer = null;
+        for (let i = 0; i < 40 && !footer; i++) {
+          await new Promise(r => setTimeout(r, 50));
+          const d = document.querySelector('ux-dialog#confirmation-dialog');
+          if (d?.querySelector('ux-dialog-header')?.textContent.includes(title)) footer = d.querySelector('ux-dialog-footer');
+        }
+        const ok = footer?.querySelector('drv-primary-button button');
+        if (ok && !footer.querySelector('.cfm-override')) {
+          const link = document.createElement('a');
+          link.className = 'cfm-override';
+          link.href = '#';
+          link.textContent = override.label;
+          link.style.cssText = 'font-size: 12px; color: #777; text-decoration: underline; cursor: pointer;' +
+                               'margin-right: auto; align-self: center; white-space: nowrap;';
+          link.addEventListener('click', e => {
+            e.preventDefault();
+            ok.click(); // close the dialog the normal way
+            override.run();
+          });
+          footer.style.display = 'flex';
+          footer.style.alignItems = 'center';
+          footer.insertBefore(link, footer.firstChild);
+        }
+      }
       done();
-    }, () => { alert(`${title}\n\n${message}`); done(); });
+    }, () => {
+      // dialog module unavailable: fall back to native dialogs
+      if (override) { if (confirm(`${title}\n\n${message}\n\nOK = ${override.label}`)) override.run(); } else alert(`${title}\n\n${message}`);
+      done();
+    });
   });
 
   const patchExport = () => {
@@ -746,17 +873,19 @@
     proto.__cfmExportCheck = true;
     const orig = proto.export;
     proto.export = async function () {
+      const args = arguments;
+      const anyway = { label: "I know what I'm doing, do it anyway!", run: () => orig.apply(this, args) };
       let short;
       try { short = await shortBreaks(this._adLogId); } catch (e) {
         await showDriveDialog(this._store, 'Export blocked',
-          `Couldn't check the log for short breaks (${e.message}), so it wasn't exported. Try again.`);
+          `Couldn't check the log for underfilled breaks (${e.message}), so it wasn't exported. Try again.`, anyway);
         return;
       }
       if (short.length) {
+        const many = short.length > 1;
         await showDriveDialog(this._store, 'Export blocked',
-          `STD breaks at :${MIN_BREAK_MINUTES.join(', :')} need at least ${MIN_BREAK_SECONDS} seconds of spots ` +
-          `(3 x 15s, or 30s + 15s). This log wasn't exported because ${short.length > 1 ? 'these breaks are' : 'this break is'} short:\n\n` +
-          short.map(b => `•  ${b.time}  –  ${b.total}s`).join('\n') + '\n\nFix the break, then export again.');
+          `${many ? 'These breaks are' : 'This break is'} underfilled and need${many ? '' : 's'} to be fixed before the log can be exported:\n\n` +
+          short.map(b => `•  ${b.time}  –  ${b.total}s`).join('\n'), anyway);
         return;
       }
       return orig.apply(this, arguments);
@@ -766,7 +895,7 @@
   const fix = () => {
     fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
     patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio(); addTrbCheckboxes(); addApproveTrbButton();
-    addLogDayArrows(); patchExport();
+    addLogDayArrows(); patchExport(); markUnderfilled();
   };
   let queued = false;
   new MutationObserver(() => {
