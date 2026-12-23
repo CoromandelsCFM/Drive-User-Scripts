@@ -14,6 +14,7 @@ Userscripts (Tampermonkey / Violentmonkey) that tweak the ad log screens in the 
 | Main log colours | STD break spot rows: light green = filled and on time with no warnings, light orange = under-filled, light red = over-filled. Spots missing audio are light blue individually. Drive's own spot highlights (clash, outside time, search hit, hover, drag) still show on top. |
 | New Audio dialog | Start Date defaults to today, End Date to a year from today (Kill Date follows automatically, as when you pick an end date), and Length to 30 seconds (the storage reference updates to match). Only fills fields that are blank. |
 | Audio media upload | On the Audio screen, media is approved automatically after a successful UPLOAD MEDIA (same as clicking "Media Approved"). Not applied on the Producer board. |
+| Reconcile screen | "ADLIBS DID AIR" button in the footer: lists every outstanding `ADLIB` spot on the log and, once confirmed, marks each as aired at its scheduled time (same as clicking "Did Air" on each). |
 
 ### Install
 

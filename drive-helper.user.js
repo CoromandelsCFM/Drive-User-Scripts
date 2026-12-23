@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Drive Helper
 // @namespace    cfm
-// @version      1.10
-// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button, previous/next day arrows on ad logs, underfilled STD breaks (red, filter, block export)
+// @version      1.11
+// @description  Drive tweaks: weekdays on dates, ad clock names, STD-only fill/clash warnings, TRB-VOICE clash exception, break/spot colouring, New Audio date/length defaults, auto-approve uploaded media, Hide TRB filter on Contracts/Clients, Approve TRB Rates button, ADLIBs Did Air button on Reconcile, previous/next day arrows on ad logs, underfilled STD breaks (red, filter, block export)
 // @match        https://cfm.drive.software/*
 // @grant        none
 // ==/UserScript==
@@ -613,17 +613,18 @@
     return (await r.json()).filter(c => isTrb(c) && c.hasRateViolation && !c.cancelled && !c.isProposal);
   };
 
-  // Progress panel: fixed card at the top of the page with a bar, count and current contract.
+  // Progress panel: fixed card at the top of the page with a bar, count and current item.
   // Bar uses the button's own text colour (Drive's accent blue). When finished it shows the summary
   // and any failures, and stays until closed.
-  const progressPanel = (accent, total) => {
+  // words: { title, allDone, someDone, summary(ok) }
+  const progressPanel = (accent, total, words) => {
     const el = document.createElement('div');
     el.className = 'cfm-progress';
     el.style.cssText = 'position: fixed; top: 70px; left: 50%; transform: translateX(-50%); z-index: 10000;' +
       'width: 420px; max-width: calc(100vw - 32px); box-sizing: border-box; padding: 16px 18px;' +
       'background: #fff; color: #333; border-radius: 6px; box-shadow: 0 6px 24px rgba(0,0,0,.25); font-size: 14px;';
     el.innerHTML = `
-      <div class="cfm-p-title" style="font-weight: 600; margin-bottom: 10px;">Approving TRB rates</div>
+      <div class="cfm-p-title" style="font-weight: 600; margin-bottom: 10px;">${words.title}</div>
       <div style="height: 10px; background: #e4e4e4; border-radius: 5px; overflow: hidden;">
         <div class="cfm-p-bar" style="height: 100%; width: 0; background: ${accent}; transition: width .2s;"></div>
       </div>
@@ -638,15 +639,15 @@
     $('.cfm-p-close').addEventListener('click', () => el.remove());
     document.body.appendChild(el);
     return {
-      step(done, contract) {
+      step(done, now = '') {
         $('.cfm-p-bar').style.width = `${(done / total) * 100}%`;
         $('.cfm-p-count').textContent = `${done} of ${total}`;
-        $('.cfm-p-now').textContent = contract ? `${contract.code}  ${contract.descriptionAdvertiser || ''}` : '';
+        $('.cfm-p-now').textContent = now;
       },
       fail(text) { $('.cfm-p-failed').textContent += `${$('.cfm-p-failed').textContent ? '\n' : 'Failed:\n'}${text}`; },
       finish(ok) {
-        $('.cfm-p-title').textContent = ok === total ? 'TRB rates approved' : 'TRB rate approvals finished';
-        $('.cfm-p-count').textContent = `Rate approved on ${ok} of ${total} contract${total > 1 ? 's' : ''}.`;
+        $('.cfm-p-title').textContent = ok === total ? words.allDone : words.someDone;
+        $('.cfm-p-count').textContent = words.summary(ok);
         $('.cfm-p-now').textContent = '';
         $('.cfm-p-close').style.display = '';
       },
@@ -666,11 +667,14 @@
       const more = list.length > 15 ? `\n…and ${list.length - 15} more` : '';
       if (!confirm(`Give the rate approval on ${list.length} TRB contract${list.length > 1 ? 's' : ''}?\n\n${names}${more}`)) return;
       document.querySelector('.cfm-progress')?.remove(); // an earlier run's summary
-      const panel = progressPanel(accent, list.length);
+      const panel = progressPanel(accent, list.length, {
+        title: 'Approving TRB rates', allDone: 'TRB rates approved', someDone: 'TRB rate approvals finished',
+        summary: ok => `Rate approved on ${ok} of ${list.length} contract${list.length > 1 ? 's' : ''}.`,
+      });
       let failed = 0;
       for (const [i, c] of list.entries()) {
         setLabel(`APPROVING ${i + 1}/${list.length}`);
-        panel.step(i, c);
+        panel.step(i, `${c.code}  ${c.descriptionAdvertiser || ''}`);
         try {
           const res = await fetch('/api/contract-approvals/approve', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -711,6 +715,85 @@
     const btn = wrap.querySelector('button');
     btn.addEventListener('click', () => approveTrbRates(btn));
     row.appendChild(wrap);
+  };
+
+  // ---- Reconcile screen: "ADLIBs Did Air" button ----
+  // ADLIB spots are read live, so playback never matches them and each needs a manual "Did Air". This
+  // sends the same call as that button for every outstanding ADLIB, aired at its scheduled time.
+  // Drive's DidAirCommand isn't used: if a call fails it leaves the screen marked busy. The rows
+  // are updated with the same "completed" action it dispatches; loading the list again straight away
+  // returns the old statuses (the server's list lags the save).
+  const reconVm = () => document.querySelector('recon')?.au?.controller?.viewModel;
+
+  const adlibsDidAir = async btn => {
+    const label = btn.querySelector('div');
+    const accent = getComputedStyle(btn).color; // read before disabling, which greys it
+    const adLogId = reconVm()?._adLogId;
+    const m = String(adLogId).match(/^(\d{4})(\d{2})(\d{2})-(\d+)$/);
+    btn.disabled = true;
+    try {
+      if (!m) throw new Error(`unrecognised ad log id "${adLogId}"`);
+      label.textContent = 'CHECKING…';
+      const r = await fetch('/api/query/ad-logs/recon', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: `${m[1]}-${m[2]}-${m[3]}`, stationId: +m[4] }),
+      });
+      if (!r.ok) throw new Error(`loading the log failed (HTTP ${r.status})`);
+      const list = (await r.json()).spots
+        .filter(s => s.timezoneCode === 'ADLIB' && s.scheduleTime && !s.airedTime)
+        .sort((a, b) => a.scheduleTime.localeCompare(b.scheduleTime));
+      const day = dayLabel(new Date(+m[1], +m[2] - 1, +m[3]));
+      if (!list.length) { alert(`No ADLIBs are waiting on ${day}.`); return; }
+      const name = s => `${s.scheduleTime.slice(0, 5)}  ${s.advertiser || ''}`;
+      const count = `${list.length} ADLIB${list.length > 1 ? 's' : ''}`;
+      if (!confirm(`Mark ${count} on ${day} as aired at the scheduled time?\n\n${list.map(name).join('\n')}`)) return;
+      document.querySelector('.cfm-progress')?.remove(); // an earlier run's summary
+      const panel = progressPanel(accent, list.length, {
+        title: 'Marking ADLIBs as aired', allDone: 'ADLIBs marked as aired', someDone: 'ADLIBs finished, some failed',
+        summary: ok => `${ok} of ${count} marked as aired on ${day}.`,
+      });
+      const aired = [];
+      for (const [i, s] of list.entries()) {
+        label.textContent = `MARKING ${i + 1}/${list.length}`;
+        panel.step(i, name(s));
+        try {
+          const res = await fetch('/api/scheduling/recon/did-air', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ spotId: s.spotId, airedTime: s.scheduleTime }),
+          });
+          if (res.ok) aired.push(s); else panel.fail(`${name(s)} (HTTP ${res.status})`);
+        } catch (e) { panel.fail(`${name(s)} (${e.message})`); }
+      }
+      panel.step(list.length);
+      panel.finish(aired.length);
+      const vm = reconVm();
+      if (vm?._adLogId !== adLogId) return; // moved to another log meanwhile
+      vm.spotsSelectionChanged({ spotIds: aired.map(s => s.spotId), selected: false }); // Drive unticks spots it has handled too
+      window.require(['@js-joda/core', 'drive-scheduling/dist/features/ad-logs/recon/workspace/actions'], ({ LocalTime }, { didAirCommand }) => {
+        for (const { spotId, scheduleTime } of aired) {
+          vm._store.dispatch(didAirCommand.completed({ adLogId, spotId,
+            delta: { airedTime: LocalTime.parse(scheduleTime), airedStatus: `Played at ${scheduleTime}` } }));
+        }
+      });
+    } catch (e) {
+      alert(`ADLIBs Did Air: ${e.message}`);
+    } finally {
+      label.textContent = 'ADLIBS DID AIR';
+      btn.disabled = false;
+    }
+  };
+
+  const addAdlibsButton = () => {
+    const reload = document.querySelector('#recon-workspace-footer drv-outline-button'); // ours goes before it
+    if (!reload || reload.classList.contains('cfm-adlibs')) return;
+    const wrap = document.createElement('drv-outline-button');
+    wrap.className = 'cfm-adlibs';
+    wrap.style.marginRight = '10px';
+    wrap.title = 'Mark every outstanding ADLIB on this log as aired at its scheduled time';
+    wrap.innerHTML = '<button><div>ADLIBS DID AIR</div></button>';
+    const btn = wrap.querySelector('button');
+    btn.addEventListener('click', () => adlibsDidAir(btn));
+    reload.before(wrap);
   };
 
   // ---- Ad log screen: previous / next day arrows ----
@@ -895,7 +978,7 @@
   const fix = () => {
     fixHeaders(); fixSelector(); fixHeaderClocks(); fixSelectorClocks();
     patchClashes(); patchWarnings(); colourBreaks(); prefillNewAudio(); addTrbCheckboxes(); addApproveTrbButton();
-    addLogDayArrows(); patchExport(); markUnderfilled();
+    addLogDayArrows(); patchExport(); markUnderfilled(); addAdlibsButton();
   };
   let queued = false;
   new MutationObserver(() => {
